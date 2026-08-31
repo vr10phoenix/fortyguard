@@ -5,15 +5,14 @@ import joblib
 from typing import Tuple, Dict, List
 import numpy as np
 import pandas as pd
-import lightgbm as lgb
+# import lightgbm as lgb
+import xgboost as xgb
 import requests
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-# ==============================================================================
-# 1. DATA INGESTION: NREL COMSTOCK TARGET (Y)
-# ==============================================================================
+# data Ingestion : 
 def load_and_preprocess_nrel(csv_path: str) -> pd.DataFrame:
     """Loads NREL ComStock 15-minute building load data and resamples to hourly aggregates."""
     if not os.path.exists(csv_path):
@@ -28,22 +27,20 @@ def load_and_preprocess_nrel(csv_path: str) -> pd.DataFrame:
 
     # Resample 15-minute sub-hourly intervals to 1-hour sums
     hourly_energy = df_nrel[[
-        "out.electricity.cooling.energy_consumption",
-        "out.electricity.total.energy_consumption"
+        "out.electricity.cooling.energy_consumption.kwh",
+        "out.electricity.total.energy_consumption.kwh"
     ]].resample("1h").sum().reset_index()
 
     hourly_energy.rename(columns={
-        "out.electricity.cooling.energy_consumption": "cooling_kwh",
-        "out.electricity.total.energy_consumption": "total_kwh"
+        "out.electricity.cooling.energy_consumption.kwh": "cooling_kwh",
+        "out.electricity.total.energy_consumption.kwh": "total_kwh"
     }, inplace=True)
 
     logging.info(f"Ingested {len(hourly_energy)} hourly load records.")
     return hourly_energy
 
 
-# ==============================================================================
-# 2. DATA INGESTION: FORTYGUARD ENVIRONMENTAL API (X)
-# ==============================================================================
+# Data ingestion via FourtyGuard API
 def fetch_fortyguard_telemetry(
     start_time: pd.Timestamp,
     end_time: pd.Timestamp,
@@ -58,7 +55,7 @@ def fetch_fortyguard_telemetry(
     api_key = api_key or os.getenv("FORTYGUARD_API_KEY")
     base_url = "https://api.fortyguard.com/v1/environmental-parameters"
 
-    if api_key and api_key != "acaf16f3b31981938011e8f869bab1bb" : 
+    if api_key : 
         logging.info(f"Querying live FortyGuard API for coordinates ({lat}, {lon})...")
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         params = {
@@ -99,10 +96,7 @@ def fetch_fortyguard_telemetry(
         "wet_bulb_temperature": wet_bulb
     })
 
-
-# ==============================================================================
-# 3. RESEARCH-GRADE FEATURE ENGINEERING PIPELINE
-# ==============================================================================
+# Feature Engineering :
 def construct_feature_matrix(energy_df: pd.DataFrame, weather_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
     """Fuses target energy loads with microclimate features and thermodynamic lags."""
     logging.info("Building physics-informed feature matrix...")
@@ -136,37 +130,33 @@ def construct_feature_matrix(energy_df: pd.DataFrame, weather_df: pd.DataFrame) 
     ]
     return clean_df, feature_cols
 
-
-# ==============================================================================
-# 4. QUANTILE LOSS & MODEL TRAINING
-# ==============================================================================
-def train_probabilistic_forecasters(
+# Model Training
+def train_probabilistic_forecaster(
     X_train: pd.DataFrame,
     y_train: pd.Series,
     quantiles: List[float] = [0.10, 0.50, 0.90]
-) -> Dict[str, lgb.LGBMRegressor]:
+) -> Dict[str, object]:
     """Trains point and quantile regressors for robust probabilistic forecasting."""
     models = {}
     
-    # 1. Point Forecaster (Mean Squared Error Objective)
+    # Point Forecaster
     logging.info("Training Point Regressor (MSE)...")
-    point_model = lgb.LGBMRegressor(
+    point_model = xgb.XGBRegressor(
         n_estimators=700,
         learning_rate=0.03,
         num_leaves=63,
         max_depth=7,
-        subsample=0.85,
-        colsample_bytree=0.85,
-        random_state=42,
-        verbosity=-1
+        tree_methods="hist",
+        device="cuda",
+        random_state=42
     )
     point_model.fit(X_train, y_train)
     models["point"] = point_model
 
-    # 2. Probabilistic Quantile Regressors (Pinball Loss)
+    # Quantile Regressors 
     for q in quantiles:
         logging.info(f"Training Quantile Regressor (Alpha = {q})...")
-        q_model = lgb.LGBMRegressor(
+        q_model = xgb.XGBRegressor(
             device="cuda",
             objective="quantile",
             alpha=q,
@@ -174,10 +164,9 @@ def train_probabilistic_forecasters(
             learning_rate=0.03,
             num_leaves=63,
             max_depth=7,
-            subsample=0.85,
-            colsample_bytree=0.85,
-            random_state=42,
-            verbosity=-1
+            tree_method="hist",
+            device="cuda",
+            random_state=42
         )
         q_model.fit(X_train, y_train)
         models[f"p{int(q*100)}"] = q_model
@@ -185,11 +174,9 @@ def train_probabilistic_forecasters(
     return models
 
 
-# ==============================================================================
-# 5. EXECUTION & METRIC VALIDATION
-# ==============================================================================
+# Execution and Validation 
 def main():
-    target_csv = "up0-g0400130-largeoffice.csv (1).xls"
+    target_csv = "up0-g0400130-largeoffice.csv"
 
     # Step 1: Load NREL Targets
     energy_df = load_and_preprocess_nrel(target_csv)
@@ -203,10 +190,10 @@ def main():
         api_key=os.getenv("FORTYGUARD_API_KEY", "acaf16f3b31981938011e8f869bab1bb")
     )
 
-    # Step 3: Feature Matrix Assembly
+    # Feature columns
     dataset, feature_cols = construct_feature_matrix(energy_df, weather_df)
 
-    # Step 4: Strict Chronological Train/Test Split (80/20)
+    # 80 : 20 train and test split
     split_idx = int(len(dataset) * 0.8)
     train_df = dataset.iloc[:split_idx]
     test_df = dataset.iloc[split_idx:]
@@ -214,10 +201,10 @@ def main():
     X_train, y_train = train_df[feature_cols], train_df["cooling_kwh"]
     X_test, y_test = test_df[feature_cols], test_df["cooling_kwh"]
 
-    # Step 5: Model Training
-    models = train_probabilistic_forecasters(X_train, y_train)
+    #  Model training
+    models = train_probabilistic_forecaster(X_train, y_train)
 
-    # Step 6: Inference & Evaluation
+    # Inference and evaluation
     point_preds = models["point"].predict(X_test)
     p10_preds = models["p10"].predict(X_test)
     p50_preds = models["p50"].predict(X_test)
@@ -238,7 +225,7 @@ def main():
     print(f"  P10 - P90 Band Coverage:  {np.mean((y_test >= p10_preds) & (y_test <= p90_preds)) * 100:.2f} %")
     print("=" * 55 + "\n")
 
-    models = train_probabilistic_forecasters(X_train, y_train)
+    # models = train_probabilistic_forecasters(X_train, y_train)
     joblib.dump(models, "thermaload_models.pkl")
     print("Model weights saved to thermaload_models.pkl")
 
